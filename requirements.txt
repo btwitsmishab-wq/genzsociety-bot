@@ -1,0 +1,6 @@
+aiogram>=3.13.0
+aiosqlite>=0.20.0
+pydantic-settings>=2.5.0
+redis>=5.1.0
+pytest>=8.3.0
+pytest-asyncio>=0.24.0
