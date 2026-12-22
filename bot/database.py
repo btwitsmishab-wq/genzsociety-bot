@@ -44,6 +44,25 @@ class Database:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(reporter_id, reported_id)
             );
+
+            CREATE TABLE IF NOT EXISTS ai_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                character_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_messages_user_char
+            ON ai_messages (user_id, character_name, id);
+
+            CREATE TABLE IF NOT EXISTS ai_usage (
+                user_id INTEGER NOT NULL,
+                usage_date TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, usage_date)
+            );
             """
         )
         await self._conn.commit()
@@ -171,3 +190,98 @@ class Database:
             if not row:
                 return 0, 0
             return int(row[0]), int(row[1])
+
+    async def append_ai_message(
+        self,
+        user_id: int,
+        character_name: str,
+        role: str,
+        content: str,
+        max_turns: int = 14,
+    ) -> None:
+        """Persist an AI conversation turn and trim old turns beyond `max_turns`."""
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            INSERT INTO ai_messages (user_id, character_name, role, content)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, character_name, role, content),
+        )
+        await self._conn.execute(
+            """
+            DELETE FROM ai_messages
+            WHERE user_id = ? AND character_name = ?
+              AND id NOT IN (
+                  SELECT id FROM ai_messages
+                  WHERE user_id = ? AND character_name = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            """,
+            (user_id, character_name, user_id, character_name, max_turns),
+        )
+        await self._conn.commit()
+
+    async def get_ai_history(
+        self,
+        user_id: int,
+        character_name: str,
+        limit: int = 14,
+    ) -> list[dict[str, str]]:
+        """Return chronological list of {'role': ..., 'content': ...} for one user."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            """
+            SELECT role, content FROM (
+                SELECT id, role, content
+                FROM ai_messages
+                WHERE user_id = ? AND character_name = ?
+                ORDER BY id DESC
+                LIMIT ?
+            ) sub
+            ORDER BY id ASC
+            """,
+            (user_id, character_name, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [{"role": str(row[0]), "content": str(row[1])} for row in rows]
+
+    async def clear_ai_history(self, user_id: int, character_name: str) -> None:
+        """Delete stored AI conversation history for one user and character."""
+        assert self._conn is not None
+        await self._conn.execute(
+            "DELETE FROM ai_messages WHERE user_id = ? AND character_name = ?",
+            (user_id, character_name),
+        )
+        await self._conn.commit()
+
+    async def increment_ai_usage(self, user_id: int, usage_date: str) -> int:
+        """Increment and return today's AI request count for a user."""
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            INSERT INTO ai_usage (user_id, usage_date, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(user_id, usage_date) DO UPDATE SET
+                count = count + 1
+            """,
+            (user_id, usage_date),
+        )
+        await self._conn.commit()
+        async with self._conn.execute(
+            "SELECT count FROM ai_usage WHERE user_id = ? AND usage_date = ?",
+            (user_id, usage_date),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]) if row else 1
+
+    async def get_ai_usage(self, user_id: int, usage_date: str) -> int:
+        """Return today's AI request count for a user."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT count FROM ai_usage WHERE user_id = ? AND usage_date = ?",
+            (user_id, usage_date),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]) if row else 0

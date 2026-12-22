@@ -32,7 +32,14 @@ class Settings(BaseSettings):
 
     admin_ids_raw: str = Field(default="", alias="ADMIN_IDS")
 
-    @field_validator("redis_url", mode="before")
+    # Groq AI Character settings (optional; falls back gracefully when unset)
+    groq_api_key: Optional[str] = Field(default=None, alias="GROQ_API_KEY")
+    groq_model: str = Field(default="openai/gpt-oss-20b", alias="GROQ_MODEL")
+    ai_user_daily_limit: int = Field(default=40, alias="AI_USER_DAILY_LIMIT")
+    ai_global_rpm_limit: int = Field(default=25, alias="AI_GLOBAL_RPM_LIMIT")
+    ai_memory_max_turns: int = Field(default=14, alias="AI_MEMORY_MAX_TURNS")
+
+    @field_validator("redis_url", "groq_api_key", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: Optional[str]) -> Optional[str]:
         if isinstance(value, str) and not value.strip():

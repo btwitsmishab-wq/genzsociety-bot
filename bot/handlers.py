@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.ai_character import MiaAIEngine
 from bot.config import Settings
 from bot.database import Database
 from bot.matchmaker import MatchmakerBackend
@@ -36,8 +37,10 @@ class AppContext:
     user_limiter: UserRateLimiter
     sender: SafeSender
     last_partner: dict[int, int]
+    ai_engine: Optional[MiaAIEngine] = None
     pending_fallback_tasks: dict[int, asyncio.Task[None]] = field(default_factory=dict)
     bot_chat_sessions: dict[int, BotPersonaSession] = field(default_factory=dict)
+    ai_chat_users: set[int] = field(default_factory=set)
 
 
 def _cancel_fallback(user_id: int, ctx: AppContext) -> None:
@@ -137,7 +140,20 @@ def _search_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔍 Find a Stranger", callback_data="action:search")],
+            [InlineKeyboardButton(text="🤖 Chat with Mia (AI)", callback_data="action:mia")],
             [InlineKeyboardButton(text="❓ Help", callback_data="action:help")],
+        ]
+    )
+
+
+def _ai_chat_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔍 Find Real Stranger", callback_data="action:switch_human"),
+                InlineKeyboardButton(text="🛑 Stop AI Chat", callback_data="action:stop"),
+            ],
+            [InlineKeyboardButton(text="🧹 Reset Memory", callback_data="action:reset_ai")],
         ]
     )
 
@@ -172,9 +188,38 @@ async def _ensure_allowed(user_id: int, ctx: AppContext, sender: SafeSender) -> 
     return True
 
 
+async def _start_ai_chat(user_id: int, ctx: AppContext) -> None:
+    if not await _ensure_allowed(user_id, ctx, ctx.sender):
+        return
+    if ctx.ai_engine is None:
+        await ctx.sender.send_text(
+            user_id,
+            "⚠️ AI chat is currently unavailable. Tap 🔍 Find a Stranger to chat with someone!",
+            reply_markup=_search_keyboard(),
+        )
+        return
+
+    # Leave any active human chat or waiting queue cleanly before entering AI chat
+    if await ctx.matchmaker.get_partner(user_id) is not None or await ctx.matchmaker.is_waiting(user_id):
+        await _stop_chat(user_id, ctx, notify_user=False, reason="ended")
+    _end_bot_session(user_id, ctx)
+
+    ctx.ai_chat_users.add(user_id)
+    await ctx.sender.send_text(
+        user_id,
+        "🤖 Connected to Mia (22, AI Character)\n\n"
+        "I'm an AI character on GenzSocietychatbot — not a real human.\n"
+        "Say hi in English or Manglish! ✨",
+        reply_markup=_ai_chat_keyboard(),
+    )
+
+
 async def _start_search(user_id: int, ctx: AppContext) -> None:
     if not await _ensure_allowed(user_id, ctx, ctx.sender):
         return
+
+    if user_id in ctx.ai_chat_users:
+        ctx.ai_chat_users.discard(user_id)
 
     if user_id in ctx.bot_chat_sessions:
         await ctx.sender.send_text(
@@ -264,6 +309,16 @@ async def _stop_chat(
     reason: str = "ended",
 ) -> Optional[int]:
     _cancel_fallback(user_id, ctx)
+    if user_id in ctx.ai_chat_users:
+        ctx.ai_chat_users.discard(user_id)
+        if notify_user:
+            await ctx.sender.send_text(
+                user_id,
+                "🤖 Left Mia's AI chat.\nTap 🔍 Find a Stranger or 🤖 Chat with Mia (AI) anytime!",
+                reply_markup=_search_keyboard(),
+            )
+        return None
+
     if _end_bot_session(user_id, ctx) is not None:
         if notify_user:
             msg = (
@@ -388,9 +443,10 @@ def create_router(ctx: AppContext) -> Router:
         await ctx.sender.send_text(
             user.id,
             "🎭 Welcome to GenzSocietychatbot!\n\n"
-            "Tap 🔍 Find a Stranger or send /search to connect with someone online right now.\n\n"
+            "Tap 🔍 Find a Stranger to chat with real people, or 🤖 Chat with Mia (AI) anytime.\n\n"
             "Commands:\n"
             "• /search — Find a random stranger\n"
+            "• /mia — Chat with Mia (AI character)\n"
             "• /next — Skip to a new stranger\n"
             "• /stop — End current chat\n"
             "• /report — Report inappropriate behavior",
@@ -422,6 +478,28 @@ def create_router(ctx: AppContext) -> Router:
             message.from_user.first_name,
         )
         await _start_search(message.from_user.id, ctx)
+
+    @router.message(Command("mia"))
+    async def cmd_mia(message: Message) -> None:
+        if not message.from_user:
+            return
+        await ctx.db.upsert_user(
+            message.from_user.id,
+            message.from_user.username,
+            message.from_user.first_name,
+        )
+        await _start_ai_chat(message.from_user.id, ctx)
+
+    @router.message(Command("forget"))
+    async def cmd_forget(message: Message) -> None:
+        if not message.from_user:
+            return
+        user_id = message.from_user.id
+        if ctx.ai_engine is not None:
+            await ctx.db.clear_ai_history(user_id, ctx.ai_engine.profile.name)
+            await ctx.sender.send_text(user_id, "🧹 Cleared your conversation memory with Mia!")
+        else:
+            await ctx.sender.send_text(user_id, "ℹ️ AI chat is not enabled.")
 
     @router.message(Command("next"))
     async def cmd_next(message: Message) -> None:
@@ -482,6 +560,19 @@ def create_router(ctx: AppContext) -> Router:
 
         if action == "search":
             await _start_search(user_id, ctx)
+        elif action == "mia":
+            await _start_ai_chat(user_id, ctx)
+        elif action == "switch_human":
+            ctx.ai_chat_users.discard(user_id)
+            await _start_search(user_id, ctx)
+        elif action == "reset_ai":
+            if ctx.ai_engine is not None:
+                await ctx.db.clear_ai_history(user_id, ctx.ai_engine.profile.name)
+            await ctx.sender.send_text(
+                user_id,
+                "🧹 Mia's memory cleared! Fresh start — say hi!",
+                reply_markup=_ai_chat_keyboard(),
+            )
         elif action == "next":
             if await _ensure_allowed(user_id, ctx, ctx.sender):
                 former_partner = await _stop_chat(user_id, ctx, notify_user=False, reason="skipped")
@@ -509,6 +600,39 @@ def create_router(ctx: AppContext) -> Router:
 
         if await ctx.db.is_banned(user_id):
             await ctx.sender.send_text(user_id, "🚫 You are banned from using this bot.")
+            return
+
+        if user_id in ctx.ai_chat_users and ctx.ai_engine is not None:
+            if not ctx.user_limiter.allow_message(user_id):
+                await ctx.sender.send_text(
+                    user_id,
+                    "⚠️ Slow down! You're sending messages too fast.",
+                )
+                return
+
+            has_media = any(
+                [
+                    message.photo,
+                    message.video,
+                    message.voice,
+                    message.audio,
+                    message.document,
+                    message.animation,
+                    message.video_note,
+                    message.sticker,
+                ]
+            )
+            text_part = (message.text or message.caption or "").strip()
+            await ctx.sender.send_typing(user_id)
+            await asyncio.sleep(random.uniform(0.7, 1.4))
+            if user_id not in ctx.ai_chat_users:
+                return
+            reply_text, _ = await ctx.ai_engine.generate_reply(
+                user_id=user_id,
+                user_text=text_part,
+                has_media=has_media,
+            )
+            await ctx.sender.send_text(user_id, reply_text)
             return
 
         session = ctx.bot_chat_sessions.get(user_id)

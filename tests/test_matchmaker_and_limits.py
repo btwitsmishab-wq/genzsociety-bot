@@ -5,6 +5,12 @@ import time
 
 import pytest
 
+from bot.ai_character import (
+    ExampleRetriever,
+    MiaAIEngine,
+    detect_language,
+    detect_mood,
+)
 from bot.config import Settings
 from bot.database import Database
 from bot.handlers import (
@@ -267,6 +273,66 @@ def test_persona_replies_and_human_delay() -> None:
     read_long, type_long = compute_human_delay("this is a much longer message asking about your favorite movies and music")
     assert read_short >= 0.9 and type_short >= 1.0
     assert (read_long + type_long) > (read_short + type_short) - 2.0
+
+
+def test_ai_language_mood_and_example_retriever() -> None:
+    assert detect_language("entha machane sugham alle?") == "Manglish"
+    assert detect_language("hey how is your evening going?") == "English"
+
+    assert detect_mood("i had a rough and sad day") == "relaxed"
+    assert detect_mood("ninne enikku ishtayi") in {"romantic", "shy"}
+    assert detect_mood("what music do u like?") == "curious"
+
+    retriever = ExampleRetriever("data/mia_examples.jsonl")
+    manglish_examples = retriever.retrieve("entha paripadi", "Manglish", limit=2)
+    assert len(manglish_examples) == 2
+    assert any(ex.lang == "manglish" for ex in manglish_examples)
+
+
+@pytest.mark.asyncio
+async def test_mia_ai_memory_isolation_and_quota_fallback() -> None:
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        settings = Settings(
+            BOT_TOKEN="123:test",
+            GROQ_API_KEY="",
+            AI_USER_DAILY_LIMIT=2,
+            AI_MEMORY_MAX_TURNS=4,
+        )
+        engine = MiaAIEngine(settings=settings, db=db)
+        assert not engine.is_groq_enabled
+
+        # User 1 and User 2 histories must stay isolated
+        reply1, used_groq1 = await engine.generate_reply(1001, "heyy")
+        reply2, used_groq2 = await engine.generate_reply(1002, "entha paripadi")
+        assert not used_groq1 and not used_groq2
+        assert len(reply1) > 0 and len(reply2) > 0
+
+        hist1 = await db.get_ai_history(1001, "Mia", limit=10)
+        hist2 = await db.get_ai_history(1002, "Mia", limit=10)
+        assert len(hist1) == 2 and hist1[0]["content"] == "heyy"
+        assert len(hist2) == 2 and hist2[0]["content"] == "entha paripadi"
+
+        # Trimming respects max_turns=4
+        await engine.generate_reply(1001, "second msg")
+        await engine.generate_reply(1001, "third msg")
+        hist1_trimmed = await db.get_ai_history(1001, "Mia", limit=10)
+        assert len(hist1_trimmed) == 4
+
+        # Daily quota enforcement
+        from datetime import datetime, timezone
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        await db.increment_ai_usage(1001, today)
+        await db.increment_ai_usage(1001, today)
+        limit_reply, _ = await engine.generate_reply(1001, "one more")
+        assert "daily AI limit" in limit_reply
+
+        await db.clear_ai_history(1001, "Mia")
+        assert await db.get_ai_history(1001, "Mia", limit=10) == []
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio
