@@ -14,6 +14,12 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from bot.config import Settings
 from bot.database import Database
 from bot.matchmaker import MatchmakerBackend
+from bot.persona import (
+    BotPersonaSession,
+    build_persona_reply,
+    compute_human_delay,
+    create_random_persona,
+)
 from bot.rate_limiter import UserRateLimiter
 from bot.sender import SafeSender
 
@@ -31,7 +37,7 @@ class AppContext:
     sender: SafeSender
     last_partner: dict[int, int]
     pending_fallback_tasks: dict[int, asyncio.Task[None]] = field(default_factory=dict)
-    bot_chat_users: set[int] = field(default_factory=set)
+    bot_chat_sessions: dict[int, BotPersonaSession] = field(default_factory=dict)
 
 
 def _cancel_fallback(user_id: int, ctx: AppContext) -> None:
@@ -40,41 +46,41 @@ def _cancel_fallback(user_id: int, ctx: AppContext) -> None:
         task.cancel()
 
 
-_FALLBACK_STATES = ("UP", "UK", "Kerala", "Bihar", "Karnataka")
+def _end_bot_session(user_id: int, ctx: AppContext) -> Optional[BotPersonaSession]:
+    session = ctx.bot_chat_sessions.pop(user_id, None)
+    if session is not None and session.reply_task is not None and not session.reply_task.done():
+        session.reply_task.cancel()
+    return session
 
 
-def _build_fallback_intro() -> tuple[str, str, str]:
-    age = str(random.randint(18, 25))
-    if random.choice((True, False)):
-        return ("M", age, "India")
-    state = random.choice(_FALLBACK_STATES)
-    return ("F", age, state)
+async def _send_delayed_persona_reply(
+    user_id: int,
+    ctx: AppContext,
+    session: BotPersonaSession,
+    has_media: bool = False,
+) -> None:
+    try:
+        combined = " ".join(session.pending_texts)
+        read_delay, typing_delay = compute_human_delay(combined)
+        await asyncio.sleep(read_delay)
+        if ctx.bot_chat_sessions.get(user_id) is not session:
+            return
 
+        await ctx.sender.send_typing(user_id)
+        await asyncio.sleep(typing_delay)
+        if ctx.bot_chat_sessions.get(user_id) is not session:
+            return
 
-def _build_bot_reply(user_text: str) -> str:
-    lower = user_text.strip().lower()
-    if any(word in lower for word in ("hi", "hey", "hello", "hlo", "sup", "yo")):
-        return random.choice(("hey", "hii", "yo what's up", "hey there"))
-    if any(word in lower for word in ("wyd", "doing", "how are u", "how r u", "hru")):
-        return random.choice(("nm just chilling wbu", "bored af tbh, u?", "just scrolling phone, wbu"))
-    if any(word in lower for word in ("where", "from", "place", "state", "city")):
-        return random.choice(("already told u lol", "u tell first", "guess"))
-    if any(word in lower for word in ("name", "insta", "snap", "tg", "id")):
-        return random.choice(("nah anon here lol", "secret haha", "let's keep it anon"))
-    if any(word in lower for word in ("bye", "gn", "gtg", "see ya")):
-        return random.choice(("alr bye", "cya!", "take care"))
-    return random.choice(
-        (
-            "lol fr?",
-            "same tbh",
-            "oh nice",
-            "haha yeah",
-            "tell me more",
-            "wait really?",
-            "idk tbh",
-            "mood",
-        )
-    )
+        # Consume any extra messages the user sent while the bot was reading/typing
+        final_text = " ".join(session.pending_texts)
+        session.pending_texts.clear()
+        reply_text = build_persona_reply(session, final_text, has_media=has_media)
+        await ctx.sender.send_text(user_id, reply_text)
+    except asyncio.CancelledError:
+        return
+    finally:
+        if session.reply_task is asyncio.current_task():
+            session.reply_task = None
 
 
 async def _run_no_match_fallback(
@@ -101,15 +107,15 @@ async def _run_no_match_fallback(
         if not sent_found:
             return
 
-        gender, age, location = _build_fallback_intro()
-        for part in (gender, age, f"{location} ri"):
+        persona = create_random_persona()
+        for part in (persona.gender, persona.age, f"{persona.location} ri"):
             await asyncio.sleep(step_delay_seconds)
             if not await ctx.sender.send_text(user_id, part):
                 return
 
         stay_interactive = random.choice((True, False)) if interactive is None else interactive
         if stay_interactive:
-            ctx.bot_chat_users.add(user_id)
+            ctx.bot_chat_sessions[user_id] = persona
             return
 
         await asyncio.sleep(skip_seconds)
@@ -170,7 +176,7 @@ async def _start_search(user_id: int, ctx: AppContext) -> None:
     if not await _ensure_allowed(user_id, ctx, ctx.sender):
         return
 
-    if user_id in ctx.bot_chat_users:
+    if user_id in ctx.bot_chat_sessions:
         await ctx.sender.send_text(
             user_id,
             "💬 You are already in a chat!\nTap ⏭ Next to skip or 🛑 Stop to end it.",
@@ -258,8 +264,7 @@ async def _stop_chat(
     reason: str = "ended",
 ) -> Optional[int]:
     _cancel_fallback(user_id, ctx)
-    if user_id in ctx.bot_chat_users:
-        ctx.bot_chat_users.discard(user_id)
+    if _end_bot_session(user_id, ctx) is not None:
         if notify_user:
             msg = (
                 "⏭ You skipped the chat."
@@ -506,18 +511,37 @@ def create_router(ctx: AppContext) -> Router:
             await ctx.sender.send_text(user_id, "🚫 You are banned from using this bot.")
             return
 
-        if user_id in ctx.bot_chat_users:
+        session = ctx.bot_chat_sessions.get(user_id)
+        if session is not None:
             if not ctx.user_limiter.allow_message(user_id):
                 await ctx.sender.send_text(
                     user_id,
                     "⚠️ Slow down! You're sending messages too fast.",
                 )
                 return
-            await asyncio.sleep(random.uniform(0.7, 1.4))
-            if user_id not in ctx.bot_chat_users:
-                return
-            reply_text = _build_bot_reply(message.text or message.caption or "")
-            await ctx.sender.send_text(user_id, reply_text)
+
+            has_media = any(
+                [
+                    message.photo,
+                    message.video,
+                    message.voice,
+                    message.audio,
+                    message.document,
+                    message.animation,
+                    message.video_note,
+                    message.sticker,
+                ]
+            )
+            text_part = (message.text or message.caption or "").strip()
+            if text_part:
+                session.pending_texts.append(text_part)
+
+            # Cancel pending reply so if user sends multiple messages quickly, bot reads all of them
+            if session.reply_task is not None and not session.reply_task.done():
+                session.reply_task.cancel()
+            session.reply_task = asyncio.create_task(
+                _send_delayed_persona_reply(user_id, ctx, session, has_media=has_media)
+            )
             return
 
         partner_id = await ctx.matchmaker.get_partner(user_id)

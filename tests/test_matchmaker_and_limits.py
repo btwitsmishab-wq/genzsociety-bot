@@ -8,15 +8,19 @@ import pytest
 from bot.config import Settings
 from bot.database import Database
 from bot.handlers import (
-    _FALLBACK_STATES,
     AppContext,
-    _build_bot_reply,
-    _build_fallback_intro,
     _cancel_fallback,
     _run_no_match_fallback,
     _stop_chat,
 )
 from bot.matchmaker import InMemoryMatchmaker
+from bot.persona import (
+    FALLBACK_STATES,
+    BotPersonaSession,
+    build_persona_reply,
+    compute_human_delay,
+    create_random_persona,
+)
 from bot.rate_limiter import TokenBucketRateLimiter, UserRateLimiter
 
 
@@ -150,6 +154,9 @@ class _DummySender:
         self.sent.append((chat_id, text))
         return True
 
+    async def send_typing(self, chat_id: int) -> None:
+        return None
+
     async def relay_message(self, message, partner_id: int) -> bool:
         return True
 
@@ -190,7 +197,7 @@ async def test_no_match_fallback_sends_message_and_skips() -> None:
         if gender == "M":
             assert base_location == "India"
         else:
-            assert base_location in _FALLBACK_STATES
+            assert base_location in FALLBACK_STATES
         assert "skipped" in sender.sent[4][1].lower()
     finally:
         await db.close()
@@ -220,13 +227,16 @@ async def test_no_match_fallback_interactive_bot_mode() -> None:
             step_delay_seconds=0.01,
             interactive=True,
         )
-        assert 778 in ctx.bot_chat_users
+        assert 778 in ctx.bot_chat_sessions
         assert len(sender.sent) == 4
         assert sender.sent[3][1].endswith(" ri")
-        assert isinstance(_build_bot_reply("hey wyd"), str)
+
+        session = ctx.bot_chat_sessions[778]
+        reply = build_persona_reply(session, "hey wyd")
+        assert isinstance(reply, str) and len(reply) > 0
 
         await _stop_chat(778, ctx, notify_user=True)
-        assert 778 not in ctx.bot_chat_users
+        assert 778 not in ctx.bot_chat_sessions
     finally:
         await db.close()
 
@@ -234,15 +244,29 @@ async def test_no_match_fallback_interactive_bot_mode() -> None:
 def test_build_fallback_intro_generates_both_variants() -> None:
     seen_prefixes: set[str] = set()
     for _ in range(100):
-        gender, age_str, location = _build_fallback_intro()
-        seen_prefixes.add(gender)
-        assert 18 <= int(age_str) <= 25
-        if gender == "M":
-            assert location == "India"
+        persona = create_random_persona()
+        seen_prefixes.add(persona.gender)
+        assert 18 <= int(persona.age) <= 25
+        if persona.gender == "M":
+            assert persona.location == "India"
         else:
-            assert gender == "F"
-            assert location in _FALLBACK_STATES
+            assert persona.gender == "F"
+            assert persona.location in FALLBACK_STATES
     assert seen_prefixes == {"M", "F"}
+
+
+def test_persona_replies_and_human_delay() -> None:
+    female = BotPersonaSession(gender="F", age="21", location="Kerala")
+    age_reply = build_persona_reply(female, "how old are you?")
+    assert "21" in age_reply
+
+    place_reply = build_persona_reply(female, "where are you from?")
+    assert "Kerala" in place_reply
+
+    read_short, type_short = compute_human_delay("hi")
+    read_long, type_long = compute_human_delay("this is a much longer message asking about your favorite movies and music")
+    assert read_short >= 0.9 and type_short >= 1.0
+    assert (read_long + type_long) > (read_short + type_short) - 2.0
 
 
 @pytest.mark.asyncio

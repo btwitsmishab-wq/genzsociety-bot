@@ -5,6 +5,7 @@ import logging
 from typing import Any, Callable, Coroutine, Optional
 
 from aiogram import Bot
+from aiogram.enums import ChatAction
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
@@ -70,6 +71,14 @@ class SafeSender:
             ),
             target_chat_id=chat_id,
         )
+
+    async def send_typing(self, chat_id: int) -> None:
+        """Show a Telegram 'typing...' indicator without failing on transient errors."""
+        try:
+            await self.rate_limiter.acquire()
+            await self.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
 
     async def relay_message(self, message: Message, partner_id: int) -> bool:
         """Copy a message anonymously to partner_id without exposing sender identity."""
