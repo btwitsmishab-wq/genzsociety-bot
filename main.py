@@ -8,7 +8,6 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand
 
-from bot.ai_character import MiaAIEngine
 from bot.config import get_settings
 from bot.database import Database
 from bot.handlers import AppContext, create_router
@@ -27,10 +26,8 @@ async def _set_bot_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Start the bot"),
         BotCommand(command="search", description="Find a random stranger"),
-        BotCommand(command="mia", description="Chat with Mia (AI character)"),
         BotCommand(command="next", description="Skip to a new stranger"),
         BotCommand(command="stop", description="End current chat"),
-        BotCommand(command="forget", description="Reset Mia AI memory"),
         BotCommand(command="report", description="Report current or last stranger"),
         BotCommand(command="help", description="How to use the bot"),
         BotCommand(command="stats", description="Live bot statistics"),
@@ -73,7 +70,6 @@ async def run_bot() -> None:
 
     bot = Bot(token=settings.bot_token)
     sender = SafeSender(bot=bot, rate_limiter=global_limiter)
-    ai_engine = MiaAIEngine(settings=settings, db=db)
     ctx = AppContext(
         settings=settings,
         db=db,
@@ -81,7 +77,6 @@ async def run_bot() -> None:
         user_limiter=user_limiter,
         sender=sender,
         last_partner={},
-        ai_engine=ai_engine,
     )
 
     dp = Dispatcher()
