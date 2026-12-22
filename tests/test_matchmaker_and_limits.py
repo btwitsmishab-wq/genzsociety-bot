@@ -336,6 +336,36 @@ async def test_mia_ai_memory_isolation_and_quota_fallback() -> None:
 
 
 @pytest.mark.asyncio
+async def test_no_match_fallback_routes_to_mia_ai_when_enabled() -> None:
+    mm = InMemoryMatchmaker()
+    sender = _DummySender()
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        settings = Settings(BOT_TOKEN="123:test", GROQ_API_KEY="")
+        engine = MiaAIEngine(settings=settings, db=db)
+        ctx = AppContext(
+            settings=settings,
+            db=db,
+            matchmaker=mm,
+            user_limiter=UserRateLimiter(),
+            sender=sender,  # type: ignore[arg-type]
+            last_partner={},
+            ai_engine=engine,
+        )
+        await mm.join_queue(999)
+        await _run_no_match_fallback(999, ctx, wait_seconds=0.05)
+
+        assert not await mm.is_waiting(999)
+        assert 999 in ctx.ai_chat_users
+        assert len(sender.sent) == 1
+        assert "Mia" in sender.sent[0][1]
+        assert "AI" in sender.sent[0][1]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_no_match_fallback_cancelled_when_matched() -> None:
     mm = InMemoryMatchmaker()
     sender = _DummySender()

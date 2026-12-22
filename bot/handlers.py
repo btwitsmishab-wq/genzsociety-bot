@@ -99,8 +99,18 @@ async def _run_no_match_fallback(
         if not await ctx.matchmaker.is_waiting(user_id):
             return
 
-        # Remove from queue so a real user doesn't pair during the simulated chat
+        # Remove from queue so a real user doesn't pair during the simulated/AI chat
         await ctx.matchmaker.leave(user_id)
+
+        if ctx.ai_engine is not None and interactive is None:
+            ctx.ai_chat_users.add(user_id)
+            await ctx.sender.send_text(
+                user_id,
+                "🤖 No real stranger is online right now — connecting you with Mia (22, AI Character)!\n\n"
+                "I'm an AI character, not a real human. Say hi in English or Manglish, or tap 🔍 Find Real Stranger anytime!",
+                reply_markup=_ai_chat_keyboard(),
+            )
+            return
 
         sent_found = await ctx.sender.send_text(
             user_id,
@@ -140,7 +150,6 @@ def _search_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔍 Find a Stranger", callback_data="action:search")],
-            [InlineKeyboardButton(text="🤖 Chat with Mia (AI)", callback_data="action:mia")],
             [InlineKeyboardButton(text="❓ Help", callback_data="action:help")],
         ]
     )
